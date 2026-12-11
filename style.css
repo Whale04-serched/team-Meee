@@ -754,4 +754,9 @@ textarea:focus {
   .hero-card h2 {
     font-size: 1.2rem;
   }
+}.error-text.info-text {
+  color: #1f695b;
+  background: #e6f4f1;
+  padding: 10px 12px;
+  border-radius: 8px;
 }
