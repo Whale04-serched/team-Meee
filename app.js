@@ -126,6 +126,7 @@ const authTabs = document.querySelectorAll('.auth-tab');
 const authForm = document.getElementById('authForm');
 const authSubmitBtn = document.getElementById('authSubmitBtn');
 const authErrorMsg = document.getElementById('authErrorMsg');
+const resendConfirmBtn = document.getElementById('resendConfirmBtn');
 
 // きほんのきDOM
 const columnCategoryFilter = document.getElementById('columnCategoryFilter');
@@ -253,38 +254,118 @@ authForm.addEventListener('submit', async (e) => {
   const password = document.getElementById('authPassword').value;
 
   authErrorMsg.classList.add('hidden');
+  authErrorMsg.classList.remove('info-text');
   authSubmitBtn.disabled = true;
 
   try {
     if (authMode === 'signup') {
       const { data, error } = await supabaseClient.auth.signUp({
         email,
-        password
+        password,
+        options: {
+          // メール確認リンクの戻り先（Supabase側のRedirect URLsにも登録が必要）
+          emailRedirectTo: window.location.origin + window.location.pathname
+        }
       });
       if (error) throw error;
 
+      // 既に登録済みのメールの場合、Supabaseはエラーではなく
+      // identities が空のユーザー情報を返すことがある（設定により挙動が異なる）
+      if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        authErrorMsg.textContent = 'このメールアドレスは既に登録されています。ログインをお試しください。';
+        authErrorMsg.classList.remove('hidden');
+        authMode = 'login';
+        updateAuthModalUI();
+        return;
+      }
+
       if (data.session) {
+        // メール確認がOFFのプロジェクト: 即ログイン
         showToast('会員登録が完了し、ログインしました！');
         authModal.classList.add('hidden');
       } else {
-        showToast('確認メールを送信しました。メール内のリンクを確認してログインしてください。');
-        authModal.classList.add('hidden');
+        // メール確認がONのプロジェクト: 確認メール送信
+        showToast('確認メールを送信しました。届かない場合は迷惑メールフォルダも確認してください。');
+        authErrorMsg.textContent = '確認メールを送信しました。メール内のリンクを開くと登録が完了します（届かない場合は迷惑メールフォルダをご確認ください）。';
+        authErrorMsg.classList.remove('hidden');
+        authErrorMsg.classList.add('info-text');
+        resendConfirmBtn.classList.remove('hidden');
       }
     } else {
-      const { error } = await supabaseClient.auth.signInWithPassword({
+      const { data, error } = await supabaseClient.auth.signInWithPassword({
         email,
         password
       });
       if (error) throw error;
 
+      if (!data.session) {
+        authErrorMsg.textContent = 'ログインに失敗しました。メール確認が未完了の場合は、確認メールのリンクを開いてください。';
+        authErrorMsg.classList.remove('hidden');
+        return;
+      }
+
       showToast('ログインしました！');
       authModal.classList.add('hidden');
     }
   } catch (err) {
-    authErrorMsg.textContent = `エラー: ${err.message}`;
+    const msg = (err && err.message) ? err.message : String(err);
+    // よくあるエラーを日本語で案内
+    if (/already registered|already exists|User already registered/i.test(msg)) {
+      authErrorMsg.textContent = 'このメールアドレスは既に登録されています。ログインしてください。';
+      authMode = 'login';
+      updateAuthModalUI();
+    } else if (/Invalid login credentials/i.test(msg)) {
+      authErrorMsg.textContent = 'メールアドレスまたはパスワードが正しくありません。未登録の場合は「新規会員登録」を選んでください。';
+    } else if (/Email not confirmed/i.test(msg)) {
+      authErrorMsg.textContent = 'メールアドレスの確認が完了していません。確認メールのリンクを開いてからログインしてください（迷惑メールフォルダもご確認ください）。';
+      // ログイン画面でも再送できるようにする
+      resendConfirmBtn.classList.remove('hidden');
+    } else if (/rate limit|too many requests|email rate limit/i.test(msg)) {
+      authErrorMsg.textContent = 'メール送信の制限に達しました。しばらく時間をおいてから再度お試しください（Supabase無料枠はメール送信数に上限があります）。';
+    } else if (/Signups not allowed/i.test(msg)) {
+      authErrorMsg.textContent = '現在新規登録が無効になっています。SupabaseのAuth設定（Signups）を確認してください。';
+    } else {
+      authErrorMsg.textContent = `エラー: ${msg}`;
+    }
     authErrorMsg.classList.remove('hidden');
   } finally {
     authSubmitBtn.disabled = false;
+  }
+});
+
+resendConfirmBtn.addEventListener('click', async () => {
+  const email = document.getElementById('authEmail').value.trim();
+  if (!email) {
+    authErrorMsg.textContent = '確認メールを再送するにはメールアドレスを入力してください。';
+    authErrorMsg.classList.remove('hidden', 'info-text');
+    return;
+  }
+  resendConfirmBtn.disabled = true;
+  authErrorMsg.classList.add('hidden');
+  authErrorMsg.classList.remove('info-text');
+  try {
+    const { error } = await supabaseClient.auth.resend({
+      type: 'signup',
+      email,
+      options: {
+        emailRedirectTo: window.location.origin + window.location.pathname
+      }
+    });
+    if (error) throw error;
+    showToast('確認メールを再送しました。迷惑メールフォルダもご確認ください。');
+    authErrorMsg.textContent = '確認メールを再送しました。メール内のリンクを開くと登録が完了します。';
+    authErrorMsg.classList.remove('hidden');
+    authErrorMsg.classList.add('info-text');
+  } catch (err) {
+    const msg = (err && err.message) ? err.message : String(err);
+    if (/rate limit|too many requests|email rate limit/i.test(msg)) {
+      authErrorMsg.textContent = 'メール送信の制限に達しました。しばらく時間をおいてから再度お試しください。';
+    } else {
+      authErrorMsg.textContent = `再送に失敗しました: ${msg}`;
+    }
+    authErrorMsg.classList.remove('hidden');
+  } finally {
+    resendConfirmBtn.disabled = false;
   }
 });
 
