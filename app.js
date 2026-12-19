@@ -149,6 +149,30 @@ const purchasedDateInput = document.getElementById('purchasedDate');
 const consumablesContainer = document.getElementById('consumablesContainer');
 const refreshConsumablesBtn = document.getElementById('refreshConsumablesBtn');
 const homeAlertSummary = document.getElementById('homeAlertSummary');
+const itemNameInput = document.getElementById('itemName');
+const itemCategorySelect = document.getElementById('itemCategory');
+const voiceInputBtn = document.getElementById('voiceInputBtn');
+const voiceStatus = document.getElementById('voiceStatus');
+const itemPhotoInput = document.getElementById('itemPhotoInput');
+const photoPreviewArea = document.getElementById('photoPreviewArea');
+const itemPhotoPreview = document.getElementById('itemPhotoPreview');
+const photoStatusText = document.getElementById('photoStatusText');
+const analyzePhotoBtn = document.getElementById('analyzePhotoBtn');
+const clearPhotoBtn = document.getElementById('clearPhotoBtn');
+
+const CONSUMABLE_CATEGORIES = ['トイレ・バス', 'キッチン', '洗濯・掃除', '日用品・衛生', '食品・飲料', 'その他'];
+const CATEGORY_KEYWORDS = {
+  'トイレ・バス': ['トイレットペーパー', 'トイレ', 'ペーパー', 'ティッシュ', '歯磨き', '歯ブラシ', 'シャンプー', 'コンディショナー', 'ボディソープ', 'ハンドソープ', '洗顔', '入浴剤', 'バス', 'カミソリ', '柔軟剤シート'],
+  'キッチン': ['ラップ', 'ホイル', 'キッチンペーパー', 'スポンジ', '食器用洗剤', '食洗機', 'ゴミ袋', '保存袋', 'ジップロック', '排水溝', 'ガスコンロ', '包丁'],
+  '洗濯・掃除': ['洗濯洗剤', '洗剤', '柔軟剤', '漂白剤', '洗濯', '掃除', 'クリーナー', 'コロコロ', 'フローリング', 'ウェットシート', '重曹', 'ハイター', '洗濯槽'],
+  '日用品・衛生': ['マスク', '消毒', '除菌', '絆創膏', '生理用品', 'ナプキン', '電池', '常備薬', '綿棒', 'ばんそうこう', 'カイロ', '虫よけ'],
+  '食品・飲料': ['米', '醤油', '味噌', '塩', '砂糖', '油', '水', 'コーヒー', 'お茶', '牛乳', '卵', '調味料', 'パスタ', 'ドリップ', 'シリアル', 'のり']
+};
+
+let speechRecognition = null;
+let isListening = false;
+let loadedConsumables = [];
+let restockHistoryByItemId = {};
 
 // =========================================================
 // ユーティリティ関数
@@ -185,6 +209,141 @@ function getTodayISO() {
   const m = String(now.getMonth() + 1).padStart(2, '0');
   const d = String(now.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+function toISODateString(date) {
+  const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function daysBetween(fromDateStr, toDateStr) {
+  const from = new Date(`${fromDateStr}T00:00:00`);
+  const to = new Date(`${toDateStr}T00:00:00`);
+  return Math.floor((to - from) / (1000 * 60 * 60 * 24));
+}
+
+function normalizeItemName(name) {
+  return (name || '')
+    .toLowerCase()
+    .replace(/[（(].*?[）)]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function itemNameSimilarity(a, b) {
+  const na = normalizeItemName(a);
+  const nb = normalizeItemName(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  if (na.includes(nb) || nb.includes(na)) return 0.85;
+  const ta = new Set(na.split(' ').filter(Boolean));
+  const tb = new Set(nb.split(' ').filter(Boolean));
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let inter = 0;
+  ta.forEach((t) => { if (tb.has(t)) inter += 1; });
+  return inter / Math.max(ta.size, tb.size);
+}
+
+function detectCategoryFromText(text) {
+  const t = (text || '').toLowerCase();
+  let best = { category: '', score: 0 };
+  Object.entries(CATEGORY_KEYWORDS).forEach(([category, keywords]) => {
+    let score = 0;
+    keywords.forEach((kw) => {
+      const k = String(kw).toLowerCase();
+      if (t.includes(k)) score += k.length >= 4 ? 2 : 1;
+    });
+    if (score > best.score) best = { category, score };
+  });
+  return best.score > 0 ? best.category : '';
+}
+
+function suggestCategoryForName(name) {
+  return detectCategoryFromText(name) || itemCategorySelect.value || 'その他';
+}
+
+function getAverage(values) {
+  if (!values.length) return null;
+  return values.reduce((sum, v) => sum + v, 0) / values.length;
+}
+
+function predictNextCycleDays(item) {
+  const base = Math.max(1, Number(item.usage_cycle_days) || 30);
+  const history = (restockHistoryByItemId[item.id] || [])
+    .map((entry) => toISODateString(entry.purchased_date))
+    .filter(Boolean)
+    .sort();
+
+  // 履歴（過去の購入日） + 現在の購入日 から実際の買い替え間隔を学習する
+  const timeline = [...history, item.purchased_date].filter(Boolean).sort();
+  const uniqueTimeline = timeline.filter((d, i) => i === 0 || d !== timeline[i - 1]);
+  const intervals = [];
+  for (let i = 1; i < uniqueTimeline.length; i += 1) {
+    const diff = daysBetween(uniqueTimeline[i - 1], uniqueTimeline[i]);
+    // 極端な値は学習ノイズとして除外
+    if (diff >= 2 && diff <= 365) intervals.push(diff);
+  }
+
+  // 同カテゴリ・似た品名の履歴も弱く利用（データが少ない時の補助）
+  let similarIntervals = [];
+  if (intervals.length < 2) {
+    loadedConsumables.forEach((other) => {
+      if (other.id === item.id) return;
+      const sameCategory = other.category === item.category;
+      const similarName = itemNameSimilarity(item.name, other.name) >= 0.45;
+      if (!sameCategory && !similarName) return;
+      const otherHistory = (restockHistoryByItemId[other.id] || [])
+        .map((entry) => toISODateString(entry.purchased_date))
+        .filter(Boolean)
+        .sort();
+      const otherTimeline = [...otherHistory, other.purchased_date].filter(Boolean).sort()
+        .filter((d, i, arr) => i === 0 || d !== arr[i - 1]);
+      for (let i = 1; i < otherTimeline.length; i += 1) {
+        const diff = daysBetween(otherTimeline[i - 1], otherTimeline[i]);
+        if (diff >= 2 && diff <= 365) similarIntervals.push(diff);
+      }
+    });
+  }
+
+  let predicted = base;
+  let reason = `初期目安 ${base}日（履歴がたまると精度UP）`;
+  let confidence = '低';
+  const historyCount = intervals.length;
+
+  if (intervals.length >= 3) {
+    const recent = intervals.slice(-5);
+    const weightedSum = recent.reduce((sum, v, idx) => sum + (v * (idx + 1)), 0);
+    const weightTotal = recent.reduce((sum, _v, idx) => sum + (idx + 1), 0);
+    const weightedAvg = weightedSum / weightTotal;
+    predicted = Math.round((weightedAvg * 0.75) + (base * 0.25));
+    reason = `過去${intervals.length}回の買い替え間隔を学習（直近重視）`;
+    confidence = intervals.length >= 5 ? '高' : '中';
+  } else if (intervals.length >= 1) {
+    const avg = getAverage(intervals);
+    const weight = intervals.length === 1 ? 0.55 : 0.7;
+    predicted = Math.round((avg * weight) + (base * (1 - weight)));
+    reason = `過去${intervals.length}回の履歴 + 初期目安を学習`;
+    confidence = intervals.length === 2 ? '中' : '低';
+  } else if (similarIntervals.length >= 2) {
+    const avg = getAverage(similarIntervals.slice(-6));
+    predicted = Math.round((avg * 0.45) + (base * 0.55));
+    reason = '同ジャンル/類似品目の傾向 + 初期目安';
+    confidence = '低';
+  }
+
+  predicted = Math.max(1, Math.min(730, predicted));
+  return {
+    predictedCycleDays: predicted,
+    baseCycleDays: base,
+    reason,
+    confidence,
+    historyCount
+  };
 }
 
 // =========================================================
@@ -603,6 +762,193 @@ function calculateConsumableStatus(purchasedDateStr, cycleDays) {
   };
 }
 
+function enrichConsumableItem(item) {
+  const prediction = predictNextCycleDays(item);
+  const calc = calculateConsumableStatus(item.purchased_date, prediction.predictedCycleDays);
+  return { ...item, calc, prediction };
+}
+
+function getRestockStorageKey() {
+  const uid = currentUser?.id || 'guest';
+  return `otasuke_restock_history_${uid}`;
+}
+
+function loadLocalRestockHistory() {
+  try {
+    const raw = localStorage.getItem(getRestockStorageKey());
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalRestockHistory(map) {
+  try {
+    localStorage.setItem(getRestockStorageKey(), JSON.stringify(map));
+  } catch {
+    // localStorage unavailable; ignore
+  }
+}
+
+function mergeHistoryMaps(...maps) {
+  const merged = {};
+  maps.forEach((map) => {
+    Object.entries(map || {}).forEach(([itemId, entries]) => {
+      if (!merged[itemId]) merged[itemId] = [];
+      (entries || []).forEach((e) => {
+        const date = toISODateString(e.purchased_date || e.date || e);
+        if (date) merged[itemId].push({ purchased_date: date });
+      });
+    });
+  });
+  Object.keys(merged).forEach((itemId) => {
+    const seen = new Set();
+    merged[itemId] = merged[itemId]
+      .filter((e) => {
+        if (seen.has(e.purchased_date)) return false;
+        seen.add(e.purchased_date);
+        return true;
+      })
+      .sort((a, b) => a.purchased_date.localeCompare(b.purchased_date));
+  });
+  return merged;
+}
+
+async function loadRestockHistory(itemIds) {
+  const localMap = loadLocalRestockHistory();
+  restockHistoryByItemId = mergeHistoryMaps(localMap);
+  if (!itemIds.length) return;
+
+  try {
+    const { data, error } = await supabaseClient
+      .from('consumable_restock_history')
+      .select('item_id, purchased_date')
+      .in('item_id', itemIds)
+      .order('purchased_date', { ascending: true });
+
+    if (error) {
+      // 履歴テーブル未作成でも既存機能は動かす（ローカル履歴のみで学習）
+      console.warn('restock history load skipped:', error.message);
+      return;
+    }
+
+    const remoteMap = {};
+    (data || []).forEach((row) => {
+      if (!remoteMap[row.item_id]) remoteMap[row.item_id] = [];
+      remoteMap[row.item_id].push({ purchased_date: toISODateString(row.purchased_date) });
+    });
+    restockHistoryByItemId = mergeHistoryMaps(localMap, remoteMap);
+  } catch (err) {
+    console.warn('restock history load skipped:', err);
+  }
+}
+
+async function recordRestockHistory(item) {
+  if (!currentUser || !item) return;
+  const date = toISODateString(item.purchased_date);
+  if (!date) return;
+
+  // ローカル保存（常に）
+  const localMap = loadLocalRestockHistory();
+  if (!localMap[item.id]) localMap[item.id] = [];
+  localMap[item.id].push({ purchased_date: date, item_name: item.name, category: item.category });
+  saveLocalRestockHistory(mergeHistoryMaps(localMap));
+
+  // Supabaseにも保存（テーブルがあれば）
+  try {
+    const payload = {
+      user_id: currentUser.id,
+      item_id: item.id,
+      item_name: item.name,
+      category: item.category,
+      purchased_date: date,
+      usage_cycle_days: item.usage_cycle_days
+    };
+    const { error } = await supabaseClient.from('consumable_restock_history').insert([payload]);
+    if (error) {
+      console.warn('restock history insert skipped:', error.message);
+    }
+  } catch (err) {
+    console.warn('restock history insert skipped:', err);
+  }
+}
+
+function renderConsumableGroups(items) {
+  if (!items.length) {
+    consumablesContainer.innerHTML = '<p class="empty-text">登録された消耗品はまだありません。上のフォームから登録しましょう！</p>';
+    return;
+  }
+
+  const grouped = new Map();
+  items.forEach((item) => {
+    const cat = item.category || 'その他';
+    if (!grouped.has(cat)) grouped.set(cat, []);
+    grouped.get(cat).push(item);
+  });
+
+  const categories = [...CONSUMABLE_CATEGORIES.filter((c) => grouped.has(c)), ...[...grouped.keys()].filter((c) => !CONSUMABLE_CATEGORIES.includes(c))];
+  consumablesContainer.innerHTML = categories.map((category) => {
+    const groupItems = (grouped.get(category) || []).sort((a, b) => a.calc.remainingDays - b.calc.remainingDays);
+    const cards = groupItems.map((item) => {
+      const { calc, prediction } = item;
+      const learnedLabel = prediction.historyCount > 0
+        ? `学習データ: ${prediction.historyCount}回の買い替え履歴`
+        : (prediction.reason.includes('同ジャンル') ? '学習データ: 同ジャンル/類似品目の傾向' : '学習データ: これから蓄積（初期目安を使用）');
+      return `
+        <article class="consumable-card status-${calc.status}">
+          <div class="consumable-header">
+            <div>
+              <h4>${escapeHtml(item.name)}</h4>
+              <p class="consumable-submeta">${escapeHtml(category)} / 基準の目安(手入力): ${prediction.baseCycleDays}日</p>
+            </div>
+            <span class="status-pill ${calc.status}">${calc.statusText}</span>
+          </div>
+
+          <div class="progress-track" aria-label="推定残量 ${calc.remainingPercent}%">
+            <div class="progress-fill ${calc.status}" style="width: ${calc.remainingPercent}%"></div>
+          </div>
+
+          <div class="consumable-details">
+            <span>推定残量目安: <strong>${calc.remainingPercent}%</strong>（AI予測サイクル: ${prediction.predictedCycleDays}日）</span>
+            <span>購入日: ${formatDateJP(item.purchased_date)} ／ <strong>AI予測の次回買い替え目安: ${calc.nextDateStr}</strong></span>
+            <span class="prediction-note">AI予測根拠: ${escapeHtml(prediction.reason)}（信頼度: ${escapeHtml(prediction.confidence)}）</span>
+            <span class="prediction-note">${escapeHtml(learnedLabel)}</span>
+          </div>
+
+          <div class="consumable-actions">
+            <button type="button" class="btn btn-primary btn-sm restock-btn" data-id="${item.id}">🛒 今日買い替えた（リセット）</button>
+            <button type="button" class="btn btn-danger btn-sm delete-item-btn" data-id="${item.id}">削除</button>
+          </div>
+        </article>
+      `;
+    }).join('');
+
+    return `
+      <section class="category-group">
+        <div class="category-group-header">
+          <div class="category-group-title-wrap">
+            <span class="category-group-icon">📦</span>
+            <h4 class="category-group-title">${escapeHtml(category)}</h4>
+          </div>
+          <span class="category-count">${groupItems.length}件</span>
+        </div>
+        <div class="consumable-list">
+          ${cards}
+        </div>
+      </section>
+    `;
+  }).join('');
+
+  consumablesContainer.querySelectorAll('.restock-btn').forEach((btn) => {
+    btn.addEventListener('click', () => restockConsumable(btn.dataset.id));
+  });
+
+  consumablesContainer.querySelectorAll('.delete-item-btn').forEach((btn) => {
+    btn.addEventListener('click', () => deleteConsumable(btn.dataset.id));
+  });
+}
+
 async function loadConsumables() {
   if (!currentUser) return;
   consumablesContainer.innerHTML = '<p class="loading-text">読み込み中...</p>';
@@ -617,64 +963,30 @@ async function loadConsumables() {
     return;
   }
 
-  if (!data || data.length === 0) {
+  loadedConsumables = data || [];
+  if (loadedConsumables.length === 0) {
     consumablesContainer.innerHTML = '<p class="empty-text">登録された消耗品はまだありません。上のフォームから登録しましょう！</p>';
     homeAlertSummary.classList.add('hidden');
     return;
   }
 
-  // 残量計算とソート（残り日数が少ない順）
-  const enriched = data.map((item) => ({
-    ...item,
-    calc: calculateConsumableStatus(item.purchased_date, item.usage_cycle_days)
-  })).sort((a, b) => a.calc.remainingDays - b.calc.remainingDays);
+  await loadRestockHistory(loadedConsumables.map((item) => item.id));
 
-  // ホーム画面への通知表示
-  const urgentItems = enriched.filter((i) => i.calc.status === 'danger' || i.calc.status === 'warning');
+  const enriched = loadedConsumables.map((item) => enrichConsumableItem(item));
+
+  // ホーム画面への通知表示（AI予測ベース）
+  const urgentItems = [...enriched]
+    .filter((i) => i.calc.status === 'danger' || i.calc.status === 'warning')
+    .sort((a, b) => a.calc.remainingDays - b.calc.remainingDays);
   if (urgentItems.length > 0) {
     const names = urgentItems.slice(0, 3).map((i) => i.name).join('、');
-    homeAlertSummary.textContent = `⚠️ そろそろなくなりそうな消耗品が ${urgentItems.length}件 あります（${names}）`;
+    homeAlertSummary.textContent = `⚠️ AI予測で買い替え時期が近い消耗品が ${urgentItems.length}件 あります（${names}）`;
     homeAlertSummary.classList.remove('hidden');
   } else {
     homeAlertSummary.classList.add('hidden');
   }
 
-  consumablesContainer.innerHTML = enriched.map((item) => {
-    const { calc } = item;
-    return `
-      <article class="consumable-card status-${calc.status}">
-        <div class="consumable-header">
-          <div>
-            <span class="badge">${escapeHtml(item.category)}</span>
-            <h4>${escapeHtml(item.name)}</h4>
-          </div>
-          <span class="status-pill ${calc.status}">${calc.statusText}</span>
-        </div>
-
-        <div class="progress-track" aria-label="推定残量 ${calc.remainingPercent}%">
-          <div class="progress-fill ${calc.status}" style="width: ${calc.remainingPercent}%"></div>
-        </div>
-
-        <div class="consumable-details">
-          <span>推定残量目安: <strong>${calc.remainingPercent}%</strong>（${item.usage_cycle_days}日ペース）</span>
-          <span>購入日: ${formatDateJP(item.purchased_date)} ／ 買い替え目安: ${calc.nextDateStr}</span>
-        </div>
-
-        <div class="consumable-actions">
-          <button type="button" class="btn btn-primary btn-sm restock-btn" data-id="${item.id}">🛒 今日買い替えた（リセット）</button>
-          <button type="button" class="btn btn-danger btn-sm delete-item-btn" data-id="${item.id}">削除</button>
-        </div>
-      </article>
-    `;
-  }).join('');
-
-  consumablesContainer.querySelectorAll('.restock-btn').forEach((btn) => {
-    btn.addEventListener('click', () => restockConsumable(btn.dataset.id));
-  });
-
-  consumablesContainer.querySelectorAll('.delete-item-btn').forEach((btn) => {
-    btn.addEventListener('click', () => deleteConsumable(btn.dataset.id));
-  });
+  renderConsumableGroups(enriched);
 }
 
 consumableForm.addEventListener('submit', async (e) => {
@@ -683,8 +995,13 @@ consumableForm.addEventListener('submit', async (e) => {
 
   const name = document.getElementById('itemName').value.trim();
   const category = document.getElementById('itemCategory').value;
-  const purchasedDate = purchasedDateInput.value;
-  const usageCycleDays = parseInt(document.getElementById('usageCycleDays').value, 10);
+  const purchasedDate = purchasedDateInput.value; // 手入力のみ
+  const usageCycleDays = parseInt(document.getElementById('usageCycleDays').value, 10); // 手入力のみ
+
+  if (!name || !purchasedDate || !Number.isFinite(usageCycleDays) || usageCycleDays <= 0) {
+    showToast('品名・購入日・使用目安日数を確認してください', true);
+    return;
+  }
 
   const { error } = await supabaseClient.from('consumables').insert([
     {
@@ -703,14 +1020,25 @@ consumableForm.addEventListener('submit', async (e) => {
 
   consumableForm.reset();
   purchasedDateInput.value = getTodayISO();
-  showToast('消耗品を登録しました！');
+  clearPhotoPreview();
+  showToast('消耗品を登録しました！買い替え履歴がたまるとAI予測がより正確になります。');
   loadConsumables();
 });
 
 async function restockConsumable(itemId) {
+  const item = loadedConsumables.find((c) => String(c.id) === String(itemId));
+  if (!item) {
+    showToast('対象の消耗品が見つかりませんでした', true);
+    return;
+  }
+
+  // 今回の購入期間を履歴として記録してから、購入日を今日に更新
+  await recordRestockHistory(item);
+
+  const today = getTodayISO();
   const { error } = await supabaseClient
     .from('consumables')
-    .update({ purchased_date: getTodayISO() })
+    .update({ purchased_date: today })
     .eq('id', itemId);
 
   if (error) {
@@ -718,7 +1046,7 @@ async function restockConsumable(itemId) {
     return;
   }
 
-  showToast('購入日を本日に更新しました！');
+  showToast('購入日を本日に更新しました！次回からAI予測に反映されます。');
   loadConsumables();
 }
 
@@ -735,6 +1063,13 @@ async function deleteConsumable(itemId) {
     return;
   }
 
+  // ローカル履歴も掃除
+  const localMap = loadLocalRestockHistory();
+  if (localMap[itemId]) {
+    delete localMap[itemId];
+    saveLocalRestockHistory(localMap);
+  }
+
   showToast('削除しました');
   loadConsumables();
 }
@@ -742,11 +1077,208 @@ async function deleteConsumable(itemId) {
 refreshConsumablesBtn.addEventListener('click', loadConsumables);
 
 // =========================================================
+// 音声入力（品名）: Web Speech API
+// =========================================================
+function setupVoiceInput() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    voiceStatus.textContent = 'このブラウザは音声入力に未対応です（Chrome/Edge推奨）。品名は手入力できます。';
+    voiceInputBtn.disabled = true;
+    return;
+  }
+
+  speechRecognition = new SpeechRecognition();
+  speechRecognition.lang = 'ja-JP';
+  speechRecognition.interimResults = true;
+  speechRecognition.continuous = false;
+
+  speechRecognition.onstart = () => {
+    isListening = true;
+    voiceInputBtn.textContent = '⏹️ 音声入力を停止';
+    voiceInputBtn.setAttribute('aria-pressed', 'true');
+    voiceStatus.textContent = '聞き取り中... 品名を話してください（例: トイレットペーパー）';
+  };
+
+  speechRecognition.onresult = (event) => {
+    let transcript = '';
+    for (let i = event.resultIndex; i < event.results.length; i += 1) {
+      transcript += event.results[i][0].transcript;
+    }
+    transcript = transcript.trim();
+    if (transcript) {
+      itemNameInput.value = transcript;
+      const guessed = detectCategoryFromText(transcript);
+      if (guessed) itemCategorySelect.value = guessed;
+      voiceStatus.textContent = `音声入力結果: 「${transcript}」${guessed ? `（カテゴリ候補: ${guessed}）` : ''}`;
+    }
+  };
+
+  speechRecognition.onerror = (event) => {
+    console.warn('speech recognition error', event.error);
+    const messages = {
+      'not-allowed': 'マイクの利用が許可されませんでした。ブラウザの権限設定を確認してください。',
+      'no-speech': '音声が検出されませんでした。もう一度お試しください。',
+      'audio-capture': 'マイクが見つかりませんでした。',
+      'network': '音声認識でネットワークエラーが発生しました。'
+    };
+    voiceStatus.textContent = messages[event.error] || '音声入力でエラーが発生しました。手入力をご利用ください。';
+  };
+
+  speechRecognition.onend = () => {
+    isListening = false;
+    voiceInputBtn.textContent = '🎤 音声入力';
+    voiceInputBtn.setAttribute('aria-pressed', 'false');
+  };
+
+  voiceInputBtn.addEventListener('click', () => {
+    if (!speechRecognition) return;
+    if (isListening) {
+      speechRecognition.stop();
+      return;
+    }
+    try {
+      speechRecognition.start();
+    } catch (err) {
+      console.warn(err);
+      voiceStatus.textContent = '音声入力を開始できませんでした。もう一度お試しください。';
+    }
+  });
+}
+
+// =========================================================
+// 写真入力（品名の補助）: 画像プレビュー + OCR(任意)
+// =========================================================
+function clearPhotoPreview() {
+  itemPhotoInput.value = '';
+  itemPhotoPreview.removeAttribute('src');
+  photoPreviewArea.classList.add('hidden');
+  photoStatusText.textContent = '写真を確認してください。「写真から読み取る」で品名候補を抽出します（必要に応じて手で修正してください）。';
+}
+
+function setupPhotoInput() {
+  itemPhotoInput.addEventListener('change', () => {
+    const file = itemPhotoInput.files && itemPhotoInput.files[0];
+    if (!file) {
+      clearPhotoPreview();
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    itemPhotoPreview.src = url;
+    photoPreviewArea.classList.remove('hidden');
+    photoStatusText.textContent = '写真を読み込みました。「写真から読み取る」を押すと品名候補を抽出します（うまく読めない場合は手入力してください）。';
+
+    // ファイル名から簡易推定（OCRの補助）
+    const baseName = file.name.replace(/.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+    if (baseName && !/^(img|image|photo|dsc|pxl|screenshot)/i.test(baseName)) {
+      if (!itemNameInput.value.trim()) {
+        itemNameInput.value = baseName;
+      }
+      const guessed = detectCategoryFromText(baseName);
+      if (guessed) itemCategorySelect.value = guessed;
+    }
+  });
+
+  clearPhotoBtn.addEventListener('click', clearPhotoPreview);
+  analyzePhotoBtn.addEventListener('click', analyzePhotoForName);
+}
+
+async function ensureTesseractLoaded() {
+  if (window.Tesseract) return window.Tesseract;
+  await new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-tesseract="1"]');
+    if (existing) {
+      existing.addEventListener('load', resolve, { once: true });
+      existing.addEventListener('error', reject, { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+    script.async = true;
+    script.dataset.tesseract = '1';
+    script.onload = resolve;
+    script.onerror = reject;
+    document.head.appendChild(script);
+  });
+  return window.Tesseract;
+}
+
+function extractProductLikeName(ocrText) {
+  const lines = (ocrText || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/[|_~]/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length >= 2)
+    .filter((l) => !/^[0-9:：.,/\\-]+$/.test(l));
+
+  if (!lines.length) return '';
+
+  // 商品名らしい行を優先（日本語/英数字を含み、長すぎない）
+  const scored = lines.map((line) => {
+    let score = 0;
+    if (/[ぁ-んァ-ン一-龥]/.test(line)) score += 2;
+    if (/[A-Za-z]/.test(line)) score += 1;
+    if (/\d/.test(line)) score += 0.2;
+    if (line.length >= 4 && line.length <= 24) score += 2;
+    if (line.length > 30) score -= 2;
+    if (/内容量|ml|g|円|税込|賞味|期限|電話|住所|https?/i.test(line)) score -= 3;
+    return { line, score };
+  }).sort((a, b) => b.score - a.score);
+
+  const best = scored[0];
+  if (!best || best.score < 1) return '';
+  return best.line.slice(0, 40);
+}
+
+async function analyzePhotoForName() {
+  const file = itemPhotoInput.files && itemPhotoInput.files[0];
+  if (!file) {
+    showToast('先に写真を選択してください', true);
+    return;
+  }
+
+  analyzePhotoBtn.disabled = true;
+  photoStatusText.textContent = '写真を解析中です...（初回はOCRライブラリの読み込みに時間がかかる場合があります）';
+
+  try {
+    const Tesseract = await ensureTesseractLoaded();
+    const result = await Tesseract.recognize(file, 'jpn+eng', {
+      logger: (m) => {
+        if (m && m.status === 'recognizing text' && typeof m.progress === 'number') {
+          const pct = Math.round(m.progress * 100);
+          photoStatusText.textContent = `写真を解析中... ${pct}%`;
+        }
+      }
+    });
+    const text = result?.data?.text || '';
+    const candidate = extractProductLikeName(text);
+    if (candidate) {
+      itemNameInput.value = candidate;
+      const guessed = detectCategoryFromText(candidate + ' ' + text);
+      if (guessed) itemCategorySelect.value = guessed;
+      photoStatusText.textContent = `読み取り候補: 「${candidate}」。必要に応じて修正してください（購入日・目安日数は手入力）。`;
+      showToast('写真から品名候補を入力しました。内容を確認してください。');
+    } else {
+      const guessed = detectCategoryFromText(text);
+      if (guessed) itemCategorySelect.value = guessed;
+      photoStatusText.textContent = '文字をうまく読み取れませんでした。品名は手入力してください（カテゴリ候補のみ反映される場合があります）。';
+      showToast('写真から品名を特定できませんでした。手入力してください。', true);
+    }
+  } catch (err) {
+    console.warn('photo analyze failed', err);
+    photoStatusText.textContent = '写真解析に失敗しました（通信状況/OCR未対応の可能性）。品名は手入力してください。';
+    showToast('写真解析に失敗しました。品名は手入力できます。', true);
+  } finally {
+    analyzePhotoBtn.disabled = false;
+  }
+}
+
+// =========================================================
 // 初期化処理
 // =========================================================
 async function initApp() {
   purchasedDateInput.value = getTodayISO();
   renderColumns('all');
+  setupVoiceInput();
+  setupPhotoInput();
 
   // 現在のセッションを取得
   const { data: { session } } = await supabaseClient.auth.getSession();
