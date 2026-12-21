@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
@@ -149,7 +149,7 @@
     <section id="view-reminder" class="view hidden">
       <div class="view-header">
         <h2>🧴 消耗品リマインダー</h2>
-        <p>購入日と交換・使い切り目安（日数）を登録して、なくなりそうなタイミングをお知らせします。</p>
+        <p>購入日と最初の使用目安（日数）を登録すると、買い替え履歴からAIが次の買い替え目安日を予測します。ジャンルごとにまとめて確認できます。</p>
       </div>
 
       <div id="reminderAuthNotice" class="card auth-notice">
@@ -161,10 +161,29 @@
         <!-- 消耗品登録フォーム -->
         <div class="card">
           <h3>消耗品を追加する</h3>
+          <p class="form-lead">品名は手入力のほか、写真読み取り・音声入力でも入力できます（購入日と使用目安日数は手入力です）。</p>
           <form id="consumableForm" class="grid-form">
-            <div class="form-row">
+            <div class="form-row form-row-wide">
               <label for="itemName">品名</label>
-              <input type="text" id="itemName" maxlength="60" placeholder="例：トイレットペーパー（12ロール）" required>
+              <div class="input-with-actions">
+                <input type="text" id="itemName" maxlength="60" placeholder="例：トイレットペーパー（12ロール）" required>
+                <div class="input-actions">
+                  <button type="button" id="voiceInputBtn" class="btn btn-outline btn-sm" aria-pressed="false">🎤 音声入力</button>
+                  <label class="btn btn-outline btn-sm file-btn" for="itemPhotoInput">📷 写真で入力</label>
+                  <input type="file" id="itemPhotoInput" accept="image/*" capture="environment" class="visually-hidden">
+                </div>
+              </div>
+              <small id="voiceStatus" class="help-text" aria-live="polite">音声入力はブラウザ対応時に利用できます（Chromeなど推奨）。</small>
+              <div id="photoPreviewArea" class="photo-preview hidden">
+                <img id="itemPhotoPreview" alt="選択した商品の写真プレビュー" class="photo-preview-img">
+                <div class="photo-preview-meta">
+                  <p id="photoStatusText" class="help-text">写真を確認してください。「写真から読み取る」で品名候補を抽出します（必要に応じて手で修正してください）。</p>
+                  <div class="photo-preview-actions">
+                    <button type="button" id="analyzePhotoBtn" class="btn btn-outline btn-sm">写真から読み取る</button>
+                    <button type="button" id="clearPhotoBtn" class="btn btn-outline btn-sm">写真をクリア</button>
+                  </div>
+                </div>
+              </div>
             </div>
             <div class="form-row">
               <label for="itemCategory">ジャンル</label>
@@ -173,16 +192,20 @@
                 <option value="キッチン">キッチン消耗品</option>
                 <option value="洗濯・掃除">洗濯・掃除洗剤</option>
                 <option value="日用品・衛生">日用品・衛生用品</option>
+                <option value="食品・飲料">食品・飲料</option>
+                <option value="その他">その他</option>
               </select>
+              <small class="help-text">音声・写真入力時は内容から自動で候補を選びます（変更可）。</small>
             </div>
             <div class="form-row">
               <label for="purchasedDate">購入日（使い始め日）</label>
               <input type="date" id="purchasedDate" required>
+              <small class="help-text">※手入力のみ</small>
             </div>
             <div class="form-row">
               <label for="usageCycleDays">使用頻度・使い切り目安（日）</label>
               <input type="number" id="usageCycleDays" min="1" max="730" value="30" required>
-              <small class="help-text">※1人で使う場合の目安：洗剤30〜45日、ティッシュ1箱14〜20日など</small>
+              <small class="help-text">※手入力のみ。最初の目安として使い、買い替え履歴からAIが予測を更新します。</small>
             </div>
             <div class="form-actions">
               <button type="submit" class="btn btn-primary">登録する</button>
@@ -192,10 +215,13 @@
 
         <!-- 消耗品一覧 -->
         <div class="list-controls">
-          <h3>登録済みの消耗品一覧（残り少ない順）</h3>
+          <div>
+            <h3>登録済みの消耗品一覧（ジャンル別）</h3>
+            <p class="muted-note">AI予測は、登録した目安日数と「今日買い替えた」履歴から次回を推定します。</p>
+          </div>
           <button id="refreshConsumablesBtn" class="btn btn-outline btn-sm">🔄 更新</button>
         </div>
-        <div id="consumablesContainer" class="consumable-list">
+        <div id="consumablesContainer" class="consumable-groups">
           <p class="loading-text">読み込み中...</p>
         </div>
       </div>
